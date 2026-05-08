@@ -10,10 +10,15 @@ from tplinkrouterc6u import (
     Firmware,
     Status,
     Connection,
+    Device,
     LTEStatus,
     SMS,
     VpnClientStatus,
 )
+try:
+    from tplinkrouterc6u import DecoNode  # type: ignore
+except ImportError:  # pragma: no cover - older lib without Deco support
+    DecoNode = None  # type: ignore
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from .const import (
@@ -57,6 +62,12 @@ class TPLinkRouterCoordinator(DataUpdateCoordinator):
         self._last_update_time: datetime | None = None
         self._sms_hashes: set[str] = set()
         self.new_sms: list[SMS] = []
+
+        # Deco mesh state. Populated each cycle when the router is a Deco
+        # (detected by hasattr 'get_decos'). Empty list otherwise.
+        self.decos: list = []
+        self.deco_clients: list[Device] = []
+        self.is_deco: bool = hasattr(router, 'get_decos')
 
         super().__init__(
             hass,
@@ -121,6 +132,16 @@ class TPLinkRouterCoordinator(DataUpdateCoordinator):
                 self.router,
                 self.router.get_lte_status,
             )
+        if self.is_deco:
+            def _fetch_deco_data():
+                decos = self.router.get_decos()
+                clients = self.router.get_clients_per_deco(decos)
+                return decos, clients
+            decos, clients = await self.hass.async_add_executor_job(
+                TPLinkRouterCoordinator.request, self.router, _fetch_deco_data,
+            )
+            self.decos = decos
+            self.deco_clients = clients
         if self.vpn_status is not None:
             new_vpn_status = await self.hass.async_add_executor_job(
                 TPLinkRouterCoordinator.request, self.router, self.router.get_vpn_client_status

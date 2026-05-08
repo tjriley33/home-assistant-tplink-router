@@ -26,14 +26,39 @@ async def async_setup_entry(
 ) -> None:
     coordinator = hass.data[DOMAIN][entry.entry_id]
     tracked: dict[MAC_ADDR, TPLinkTracker] = {}
+    tracked_decos: dict[MAC_ADDR, TPLinkDecoNodeTracker] = {}
 
     @callback
     def coordinator_updated():
         """Update the status of the device."""
         update_items(coordinator, async_add_entities, tracked)
+        if coordinator.is_deco:
+            update_deco_nodes(coordinator, async_add_entities, tracked_decos)
 
     entry.async_on_unload(coordinator.async_add_listener(coordinator_updated))
     coordinator_updated()
+
+
+def _deco_name(deco) -> str:
+    return deco.custom_nickname or deco.nickname or deco.macaddr
+
+
+@callback
+def update_deco_nodes(
+        coordinator: TPLinkRouterCoordinator,
+        async_add_entities: AddEntitiesCallback,
+        tracked_decos: dict[MAC_ADDR, TPLinkDecoNodeTracker],
+) -> None:
+    new: list[TPLinkDecoNodeTracker] = []
+    for deco in coordinator.decos:
+        if deco.macaddr in tracked_decos:
+            tracked_decos[deco.macaddr].deco = deco
+        else:
+            ent = TPLinkDecoNodeTracker(coordinator, deco)
+            tracked_decos[deco.macaddr] = ent
+            new.append(ent)
+    if new:
+        async_add_entities(new)
 
 
 @callback
@@ -46,7 +71,11 @@ def update_items(
     new_tracked: list[TPLinkTracker] = []
     active: list[MAC_ADDR] = []
     fire_event = tracked != {}
-    for device in coordinator.status.devices:
+    # On Deco, prefer the per-node-attributed client list (carries deco_mac,
+    # wire_type, interface). Fall back to status.devices for everything else.
+    devices = coordinator.deco_clients if coordinator.is_deco and coordinator.deco_clients \
+        else coordinator.status.devices
+    for device in devices:
         active.append(device.macaddr)
         if device.macaddr not in tracked:
             tracked[device.macaddr] = TPLinkTracker(coordinator, device)
@@ -144,7 +173,24 @@ class TPLinkTracker(CoordinatorEntity, ScannerEntity):
             attributes['traffic_usage'] = self.device.traffic_usage
         if self.device.signal is not None:
             attributes['signal'] = self.device.signal
+        # Deco-specific attribution (None on non-Deco routers).
+        deco_mac = getattr(self.device, 'deco_mac', None)
+        if deco_mac is not None:
+            attributes['connected_to_deco'] = deco_mac
+            attributes['connected_to_deco_name'] = self._deco_friendly_name(deco_mac)
+        wire_type = getattr(self.device, 'wire_type', None)
+        if wire_type is not None:
+            attributes['wire_type'] = wire_type
+        interface = getattr(self.device, 'interface', None)
+        if interface is not None:
+            attributes['interface'] = interface
         return attributes
+
+    def _deco_friendly_name(self, deco_mac: str) -> str:
+        for d in self.coordinator.decos:
+            if d.macaddr == deco_mac:
+                return _deco_name(d)
+        return deco_mac
 
     @property
     def data(self) -> dict[str, str]:
@@ -153,6 +199,74 @@ class TPLinkTracker(CoordinatorEntity, ScannerEntity):
             'ip_address': self.ip_address,
             'mac_address': self.mac_address,
         }.items())
+
+    @property
+    def entity_registry_enabled_default(self) -> bool:
+        return True
+
+
+class TPLinkDecoNodeTracker(CoordinatorEntity, ScannerEntity):
+    """One entity per Deco node in the mesh — tracks online/offline state."""
+
+    def __init__(self, coordinator: TPLinkRouterCoordinator, deco) -> None:
+        self.deco = deco
+        super().__init__(coordinator)
+
+    @property
+    def is_connected(self) -> bool:
+        return self.deco.is_online
+
+    @property
+    def source_type(self) -> str:
+        return SourceType.ROUTER
+
+    @property
+    def name(self) -> str:
+        return f"Deco {_deco_name(self.deco)}"
+
+    @property
+    def hostname(self) -> str:
+        return _deco_name(self.deco)
+
+    @property
+    def mac_address(self) -> MAC_ADDR:
+        return self.deco.macaddr
+
+    @property
+    def ip_address(self) -> str | None:
+        return self.deco.ipaddr
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self.coordinator.unique_id}_{DOMAIN}_deco_{self.deco.macaddr}"
+
+    @property
+    def icon(self) -> str:
+        return "mdi:router-wireless" if self.is_connected else "mdi:router-wireless-off"
+
+    @property
+    def client_count(self) -> int:
+        return sum(1 for c in self.coordinator.deco_clients
+                   if getattr(c, 'deco_mac', None) == self.deco.macaddr)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str | None]:
+        return {
+            'client_count': self.client_count,
+            'role': self.deco.role,
+            'model': self.deco.model,
+            'hardware_version': self.deco.hardware_ver,
+            'software_version': self.deco.software_ver,
+            'group_status': self.deco.group_status,
+            'inet_status': self.deco.inet_status,
+            'inet_error_msg': self.deco.inet_error_msg,
+            'signal_2g': self.deco.signal_2g,
+            'signal_5g': self.deco.signal_5g,
+            'signal_6g': self.deco.signal_6g,
+            'connection_type': self.deco.connection_type,
+            'backhaul_speed': self.deco.backhaul_speed,
+            'parent_device_id': self.deco.parent_device_id,
+        }
 
     @property
     def entity_registry_enabled_default(self) -> bool:
